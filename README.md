@@ -1,16 +1,18 @@
-# Keysight N6705C power captures of PQC test loops on a Lichee RV Nano W
+# Keysight N6705C power traces of PQC test loops on a Lichee RV Nano W
 
-Board-input voltage and current traces recorded while a Lichee RV Nano W (RV64) ran the ML-KEM, ML-DSA, and SLH-DSA test loops used in the paper *An Adaptive Post-Quantum Cryptography Architecture for IoT: Deployment and Evaluation for Quantum-Safe Networks* (Dong-Quan Nguyen, Quan Le, Nhat-Phat Huynh, University of Information Technology, VNU-HCM).
+Board-input voltage and current traces recorded while a Lichee RV Nano W (RV64) ran the ML-KEM, ML-DSA, and SLH-DSA test loops used in the paper *Tiered Post-Quantum Cryptography for IoT: Physical RV64 Benchmarking and Security Evaluation* (Dong Quan Nguyen, Nhat Phat Huynh, Quan Le, and Minh Son Nguyen, University of Information Technology, VNU-HCM).
 
-The repository holds the raw logger files, the operator's run notes, the script that produces the paper's energy table, and its output. Everything in `analysis/` can be regenerated from `data/` with the script.
+The repository holds the raw logger files, the operator's run notes, the scripts that produce the paper's energy table, cross-checks, placement-bound numbers, power-trace figure, and finite-state protocol checks. Everything in `analysis/` can be regenerated from `data/` with the scripts.
 
 ## Contents
 
 ```
 data/       12 raw .dlog files, one per parameter set, and the operator's run notes
-scripts/    analyse_energy_logs.py, crosscheck_pqm4_stress.py (Python standard library only)
-analysis/   summary.json, energy_results.csv, crosscheck_pqm4_stress.json, decoder_crosscheck.json
-models/     gateway_check.py and uplink_check.py, checks of the gateway protocol model
+scripts/    analyse_energy_logs.py, crosscheck_pqm4_stress.py, reconcile_pqm4_admission.py,
+            generate_power_figure.py, verify_protocol_model.py (Python standard library only)
+analysis/   summary.json, energy_results.csv, crosscheck_pqm4_stress.json,
+            decoder_crosscheck.json, fig_power_traces.tex
+models/     earlier prototypes (gateway_check.py and single-session two-message uplink_check.py)
 ```
 
 ## Measurement setup
@@ -43,9 +45,12 @@ python3 scripts/analyse_energy_logs.py --tails
 python3 scripts/analyse_energy_logs.py --uncertainty
 python3 scripts/analyse_energy_logs.py --output analysis/summary.json --csv analysis/energy_results.csv
 python3 scripts/crosscheck_pqm4_stress.py --output analysis/crosscheck_pqm4_stress.json
+python3 scripts/reconcile_pqm4_admission.py
+python3 scripts/generate_power_figure.py
+python3 scripts/verify_protocol_model.py
 ```
 
-The first command prints the LaTeX rows of the paper's energy table and, for each run, the noted completion time next to the edge found in the trace. The second prints the uncertainty checks described below; it takes a minute or two. `--check-table path/to/table.tex` exits with an error if any of the twelve rounded rows is missing from a LaTeX table. The cross-check script reads `analysis/summary.json`, so run the third command first.
+The first command prints the LaTeX rows of the paper's energy table and, for each run, the noted completion time next to the edge found in the trace. The second prints the uncertainty checks described below; it takes a minute or two. `--check-table path/to/table.tex` exits with an error if any of the twelve rounded rows is missing from a LaTeX table. `crosscheck_pqm4_stress.py` reads `analysis/summary.json`, so run the third command first. `reconcile_pqm4_admission.py` reproduces the paper's Cortex-M4 cycle ratios, stress-client CPU differences, and Eq. (3) placement-bound rows (Table IX and Table XI). `generate_power_figure.py` prints the single-run uncertainty terms and regenerates `analysis/fig_power_traces.tex` (pass `--output` to write elsewhere). `verify_protocol_model.py` runs the finite-state protocol checker described below.
 
 ## Method
 
@@ -93,42 +98,20 @@ Combining the last two gives a standard uncertainty of 3.1 to 4.8% per configura
 
 The same script predicts the client CPU time of the paper's stress test, where each client only signs (ML-DSA, SLH-DSA) or decapsulates (ML-KEM). Scaling the iteration time by the pqm4 share of that operation gives a predicted CPU time per client. getrusage splits user and system time in whole scheduler ticks (in the released Kyber log most records have one of the two at zero, while their sum varies by about 0.1 ms), so the script compares user plus system time. For ML-KEM-768/1024 and ML-DSA-65/87 the clients use 1.7 to 1.9 ms more than predicted, a fixed per-process overhead; for the six SLH-DSA sets, where that overhead is negligible, the excess is 1.4 to 6.7%. The stress means are copied into the script from the paper's table.
 
-## Bounded check of the gateway frame protocol
+## Finite-state check of the local AEAD and three-flight uplink protocols
 
-`models/gateway_check.py` is not about the power data. It backs the security argument in the paper's architecture section. Frames between devices and the gateway are modelled as symbolic AEAD terms (key, device, counter, payload) with the counter as nonce. Two honest devices send, a third device is compromised, and the adversary can replay, reorder, and forge with any key it holds. The script explores every reachable state (a few seconds, standard library only):
+`scripts/verify_protocol_model.py` backs Section III-D of the paper (Python standard library only, runs in a few seconds):
 
 ```sh
-python3 models/gateway_check.py
+python3 scripts/verify_protocol_model.py
 ```
 
-| Variant | Reachable states | Nonce reuse | Forged origin | Replay accepted |
-|---|---:|---|---|---|
-| Design: per-device keys, persistent counters, gateway keeps last counter | 3,969 | none | none | none |
-| Shared group key | 35,721 | 2 actions | 1 action | none |
-| Device restarts its counter without re-keying | 39,681 | 3 actions | none | none |
-| Gateway loses its counter table | 232,119 | none | none | 4 actions |
+It checks two finite-state Dolev-Yao models by exhaustive breadth-first search:
 
-The design result does not change when the bounds grow (`--honest`, `--counters`):
+- **Local AEAD layer:** two honest devices, one compromised peer holding its own key, counters up to 2 (2,401 reachable states; all pass origin authentication, freshness, and nonce uniqueness), plus three weakened variants (shared group key, reset without re-keying, gateway dropping counters) that break within 2–3 steps.
+- **Three-flight uplink handshake:** honest peer `D1`, compromised registered peer `D2` holding its own valid key, cloud `C`, monotonic session counter `cnt_D`, domain/ID-bound ML-DSA signatures on Flights 1–2, transcript KDF, Flight-3 AEAD confirmation, and joint post-handshake reveal of `(sk_D1, sk_C)`. Exhaustive search checks 22,619 states (two sessions per peer, concurrent `D1`, uncapped pending queue) and 33,117 states (three sessions per peer, serial `D1`) with zero violations, plus seven weakened variants (dropping ID binding, counter filter, `sigma_D`, `sigma_C`, ephemeral KEM, `dk_e` erasure, or Flight 3) that produce minimal 2–4 step attack traces.
 
-| Honest devices | Highest counter | Reachable states | Result for the design |
-|---:|---:|---:|---|
-| 2 | 2 | 3,969 | P0, P1, P2 hold |
-| 2 | 3 | 195,075 | P0, P1, P2 hold |
-| 3 | 2 | 83,349 | P0, P1, P2 hold |
-| 3 | 3 | 16,581,375 | P0, P1, P2 hold (about 7 minutes) |
-
-It is still a bounded check of the local layer with two payload values, not a proof of the full protocol.
-
-`models/uplink_check.py` covers the cloud-facing exchange: D sends an ephemeral ML-KEM public key signed with its long-term key, C encapsulates to it and signs the ciphertext together with that key. The adversary can replace either message with anything it can build, and the long-term keys of D and C leak after the session.
-
-| Variant | Key secrecy | Forward secrecy | Agreement |
-|---|---|---|---|
-| Design | holds | holds | holds |
-| Device key not signed | violated | holds | holds |
-| Cloud response not signed | violated | holds | violated |
-| Static cloud KEM key instead of an ephemeral one | holds | violated | holds |
-
-This is one session with a fixed set of adversary messages, so it shows why each element is needed rather than proving the protocol secure in general.
+The earlier prototypes in `models/` (`gateway_check.py` and the single-session two-message `uplink_check.py`) are kept for history; `scripts/verify_protocol_model.py` is the current checker cited by the paper.
 
 ## Noted completion times against the trace
 
